@@ -31,6 +31,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod dualsense;
 mod feedback;
 mod haptics;
 pub(crate) mod menumouse;
@@ -198,6 +199,9 @@ pub fn install_dualsense_triggers() {
     {
         playstation::install_hook();
         haptics::install();
+        if let Some(base) = crate::runtime::main_image() {
+            dualsense::install(crate::mouselook::BUILD, base);
+        }
     }
 }
 
@@ -221,6 +225,7 @@ pub fn shutdown() {
     {
         haptics::stop();
         playstation::stop_rumble();
+        dualsense::release();
     }
 }
 
