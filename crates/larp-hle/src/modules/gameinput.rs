@@ -197,10 +197,15 @@ pub fn xinput_connected() -> bool {
 pub fn install_dualsense_triggers() {
     #[cfg(windows)]
     {
-        playstation::install_hook();
-        haptics::install();
         if let Some(base) = crate::runtime::main_image() {
             dualsense::install(crate::mouselook::BUILD, base);
+        }
+        // The HID reader's output path and its PadHaptics capture are the
+        // title's own unless our stack is on: both write to the pad, and the
+        // stack owns it through SDL.
+        if !dualsense::on() {
+            playstation::install_hook();
+            haptics::install();
         }
     }
 }

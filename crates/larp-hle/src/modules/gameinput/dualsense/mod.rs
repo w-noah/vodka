@@ -77,6 +77,12 @@ fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_DUALSENSE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Whether the stack is on at all: `LARP_DUALSENSE=0` leaves the pad to the
+/// title's own behaviour.
+pub(crate) fn on() -> bool {
+    enabled()
+}
+
 /// `LARP_DS_LOG=1`: what went to the pad, four times a second
 /// (`haptics::trace`).
 fn logging() -> bool {
