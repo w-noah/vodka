@@ -317,6 +317,11 @@ trait Source: Send {
     fn pad_is_playstation(&self, _slot: usize) -> bool {
         false
     }
+    /// A DualSense's touchpad in `slot`, and its click, as the source has
+    /// them now; `None` when the source has no such pad.
+    fn touchpad(&mut self, _slot: usize) -> Option<(touchpad::TouchFrame, bool)> {
+        None
+    }
     /// Overlay the script after sampling host activity. Report its own B even during overlap.
     fn apply_script(&mut self, _slot_zero: &mut Option<PadState>) -> bool {
         false
@@ -1634,6 +1639,8 @@ pub struct Hub {
     /// Newest pending motor request, packed by [`Feedback::motors`].
     rumble: AtomicU64,
     state: Mutex<State>,
+    /// The slots' touchpads, fed what the source gave (`touchpads`).
+    touchpads: Mutex<[touchpad::TouchpadTracker; PADS]>,
     /// A device callback returned.
     returned: Condvar,
 }
@@ -1665,6 +1672,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             motor_targets: Mutex::new(Vec::new()),
+            touchpads: Mutex::new(std::array::from_fn(|_| touchpad::TouchpadTracker::new())),
             rumble: AtomicU64::new(0),
             source: Mutex::new(source),
             state: Mutex::new(State {
@@ -1737,6 +1745,34 @@ impl Hub {
         }
     }
 
+    /// Feeds the slots' touchpads what the source gave, and takes what the
+    /// gestures mean: the map's pan and pinch, and a virtual D-pad pulse.
+    fn touchpads(&self, touch: &[Option<(touchpad::TouchFrame, bool)>; PADS]) -> u32 {
+        let mode = touchpad::mode();
+        if mode == touchpad::TouchpadMode::Off {
+            return 0;
+        }
+        let map_open = crate::mouselook::map_active();
+        let now = Instant::now();
+        let mut trackers = lock(&self.touchpads);
+        let mut pulse = 0;
+        for (slot, touch) in touch.iter().enumerate() {
+            let Some(&(frame, clicked)) = touch.as_ref() else {
+                continue;
+            };
+            let packets = touchpad::packets_of(frame);
+            let out = trackers[slot].update(mode, &packets, clicked, map_open, false, now);
+            if out.map_pan != [0.0, 0.0] {
+                menumouse::push_touch_drag(out.map_pan[0], out.map_pan[1]);
+            }
+            if out.map_zoom != 0 {
+                menumouse::push_zoom_wheel(out.map_zoom);
+            }
+            pulse |= out.pulse_buttons;
+        }
+        pulse
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
     }
@@ -1745,7 +1781,7 @@ impl Hub {
     fn poll(&self, auto: &mut AutoHid, reports: &mut Vec<(u64, PadState)>) {
         stats::poll_begins();
         let mode = playstation::mode();
-        let (mut pads, host_ids, ps_slots, keys, scripted, script_b) = {
+        let (mut pads, host_ids, ps_slots, keys, scripted, script_b, touch) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -1757,8 +1793,9 @@ impl Hub {
             let script_b = source.apply_script(&mut scripted);
             let typed = Instant::now();
             let keys = source.keys();
+            let touch: [_; PADS] = std::array::from_fn(|slot| source.touchpad(slot));
             stats::poll_host(wait, typed.elapsed());
-            (pads, host_ids, ps_slots, keys, scripted, script_b)
+            (pads, host_ids, ps_slots, keys, scripted, script_b, touch)
         };
         auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
         {
@@ -1789,7 +1826,11 @@ impl Hub {
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let host_pad = joined_input(mode, &pads, hid_ps_pad);
+        let mut host_pad = joined_input(mode, &pads, hid_ps_pad);
+        let touch_pulse = self.touchpads(&touch);
+        if touch_pulse != 0 {
+            host_pad.buttons |= touch_pulse;
+        }
         let back = if host_pad.buttons & B != 0 {
             menu_back(&pads, host_ids, hid, physical_zero, script_b)
         } else {

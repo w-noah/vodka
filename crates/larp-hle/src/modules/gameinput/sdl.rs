@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, Motors, PADS, Packets, PadState,
-    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, dualsense, host, lock,
+    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, dualsense, host, lock, touchpad,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -179,6 +179,8 @@ api! {
     hid_open_path: c"SDL_hid_open_path" => unsafe extern "C" fn(*const c_char) -> *mut c_void,
     hid_write: c"SDL_hid_write" => unsafe extern "C" fn(*mut c_void, *const u8, usize) -> c_int,
     hid_close: c"SDL_hid_close" => unsafe extern "C" fn(*mut c_void) -> c_int,
+    get_num_gamepad_touchpads: c"SDL_GetNumGamepadTouchpads" => unsafe extern "C" fn(Gamepad) -> c_int,
+    get_gamepad_touchpad_finger: c"SDL_GetGamepadTouchpadFinger" => unsafe extern "C" fn(Gamepad, c_int, c_int, *mut bool, *mut f32, *mut f32, *mut f32) -> bool,
 }
 
 impl Api {
@@ -277,6 +279,9 @@ struct Shared {
     /// The motor speeds the title asked for last per slot (low, high) that
     /// the thread has not sent yet.
     rumble: Mutex<[Option<Motors>; PADS]>,
+    /// A DualSense's touchpad per slot: the fingers SDL reports, and the
+    /// touchpad click.
+    touch: Mutex<[Option<(touchpad::TouchFrame, bool)>; PADS]>,
 }
 
 /// The source: SDL's pads, the keyboard as with XInput.
@@ -299,6 +304,10 @@ impl Source for Sdl {
         lock(&self.shared.pads)[slot].is_some_and(|p| p.is_playstation)
     }
 
+    fn touchpad(&mut self, slot: usize) -> Option<(touchpad::TouchFrame, bool)> {
+        lock(&self.shared.touch)[slot]
+    }
+
     fn keys(&mut self) -> Vec<KeyState> {
         host::keys()
     }
@@ -316,6 +325,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
         rumble: Mutex::new([None; PADS]),
+        touch: Mutex::new([None; PADS]),
     });
     // Unbuffered: a thread that starts after the wait gave up finds no one
     // to tell, and stops SDL.
@@ -406,7 +416,12 @@ struct DualSense {
 struct Raw {
     buttons: u32,
     axes: [i16; AXES],
+    /// `SDL_GAMEPAD_BUTTON_TOUCHPAD`: a push on the pad's touchpad.
+    click: bool,
 }
+
+/// `SDL_GAMEPAD_BUTTON_TOUCHPAD`.
+const TOUCHPAD_BUTTON: c_int = 20;
 
 fn buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
     BUTTONS
@@ -422,6 +437,7 @@ impl Raw {
             Raw {
                 buttons: buttons_from(|button| (api.get_gamepad_button)(gamepad, button)),
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
+                click: (api.get_gamepad_button)(gamepad, TOUCHPAD_BUTTON),
             }
         }
     }
@@ -537,6 +553,7 @@ impl Thread<'_> {
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            lock(&self.shared.touch)[slot] = None;
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -611,6 +628,31 @@ impl Thread<'_> {
         })
     }
 
+    /// A DualSense's fingers and click, as SDL has them now.
+    fn touch(&self, gamepad: Gamepad, click: bool) -> Option<(touchpad::TouchFrame, bool)> {
+        // SAFETY: an open gamepad.
+        if unsafe { (self.api.get_num_gamepad_touchpads)(gamepad) } < 1 {
+            return None;
+        }
+        let mut finger = |finger: c_int| {
+            let (mut down, mut x, mut y, mut pressure) = (false, 0.0_f32, 0.0_f32, 0.0_f32);
+            // SAFETY: as above; SDL writes the outs, or says it did not.
+            let read = unsafe {
+                (self.api.get_gamepad_touchpad_finger)(
+                    gamepad,
+                    0,
+                    finger,
+                    &mut down,
+                    &mut x,
+                    &mut y,
+                    &mut pressure,
+                )
+            };
+            (read && down).then_some((x, y))
+        };
+        Some((touchpad::frame_from_sdl([finger(0), finger(1)]), click))
+    }
+
     /// The open pads' states into the snapshot.
     fn read(&mut self) {
         let mut changed = [None; PADS];
@@ -619,6 +661,10 @@ impl Thread<'_> {
                 continue;
             };
             let raw = Raw::read(&self.api, pad.gamepad);
+            let touch = pad.dualsense.as_ref().and_then(|_| self.touch(pad.gamepad, raw.click));
+            if touch != lock(&self.shared.touch)[slot] {
+                lock(&self.shared.touch)[slot] = touch;
+            }
             if raw != pad.raw {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
