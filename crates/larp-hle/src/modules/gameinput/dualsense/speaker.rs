@@ -159,11 +159,32 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
             .map_err(|e| format!("the routing's fallback: {e}"))?;
         larp_loader::call_site(base + LOOKUP_CALL, &LOOKUP_CALL_BYTES, group_for as *const () as usize)
             .map_err(|e| format!("the group lookup: {e}"))?;
-        larp_loader::jump_site(base + SELECTOR_6, &SELECTOR_6_BYTES, selector_6 as *const () as usize)
+        jump_site(base + SELECTOR_6, &SELECTOR_6_BYTES, selector_6 as *const () as usize)
             .map_err(|e| format!("the selector-6 case: {e}"))?;
     }
     INSTALLED.store(true, Ordering::Release);
     Ok(())
+}
+
+/// Patches the six-byte `jcc rel32` at `target` to jump to `hook`: the larp
+/// trees' `jump_site`, over this loader's `patch` (which fixes the bytes in
+/// place and checks they are still `old`).
+///
+/// # Safety
+///
+/// `target` is mapped code of the title image, as `larp_loader::patch`.
+unsafe fn jump_site(
+    target: usize,
+    old: &[u8; 6],
+    hook: usize,
+) -> Result<(), larp_loader::DetourError> {
+    let Ok(delta) = i32::try_from(hook as i64 - (target as i64 + 6)) else {
+        return Err(larp_loader::DetourError::OtherCode(target));
+    };
+    let mut new = *old;
+    new[2..].copy_from_slice(&delta.to_le_bytes());
+    // SAFETY: the caller's.
+    unsafe { larp_loader::patch(target, old, &new) }
 }
 
 /// In place of `mov edi, 2`: 6 (the voice's own selector) while selector 6
