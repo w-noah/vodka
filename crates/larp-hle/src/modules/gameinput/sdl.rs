@@ -22,7 +22,7 @@
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
@@ -390,6 +390,31 @@ fn sdl() -> Result<(Api, String), String> {
     Ok((api, what))
 }
 
+/// A DualSense's fingers and click, as SDL has them now.
+fn touch(api: &Api, gamepad: Gamepad, click: bool) -> Option<(touchpad::TouchFrame, bool)> {
+    // SAFETY: an open gamepad.
+    if unsafe { (api.get_num_gamepad_touchpads)(gamepad) } < 1 {
+        return None;
+    }
+    let finger = |finger: c_int| {
+        let (mut down, mut x, mut y, mut pressure) = (false, 0.0_f32, 0.0_f32, 0.0_f32);
+        // SAFETY: as above; SDL writes the outs, or says it did not.
+        let read = unsafe {
+            (api.get_gamepad_touchpad_finger)(
+                gamepad,
+                0,
+                finger,
+                &mut down,
+                &mut x,
+                &mut y,
+                &mut pressure,
+            )
+        };
+        (read && down).then_some((x, y))
+    };
+    Some((touchpad::frame_from_sdl([finger(0), finger(1)]), click))
+}
+
 /// A pad SDL opened, in a slot.
 struct Pad {
     id: u32,
@@ -628,40 +653,16 @@ impl Thread<'_> {
         })
     }
 
-    /// A DualSense's fingers and click, as SDL has them now.
-    fn touch(&self, gamepad: Gamepad, click: bool) -> Option<(touchpad::TouchFrame, bool)> {
-        // SAFETY: an open gamepad.
-        if unsafe { (self.api.get_num_gamepad_touchpads)(gamepad) } < 1 {
-            return None;
-        }
-        let mut finger = |finger: c_int| {
-            let (mut down, mut x, mut y, mut pressure) = (false, 0.0_f32, 0.0_f32, 0.0_f32);
-            // SAFETY: as above; SDL writes the outs, or says it did not.
-            let read = unsafe {
-                (self.api.get_gamepad_touchpad_finger)(
-                    gamepad,
-                    0,
-                    finger,
-                    &mut down,
-                    &mut x,
-                    &mut y,
-                    &mut pressure,
-                )
-            };
-            (read && down).then_some((x, y))
-        };
-        Some((touchpad::frame_from_sdl([finger(0), finger(1)]), click))
-    }
-
     /// The open pads' states into the snapshot.
     fn read(&mut self) {
         let mut changed = [None; PADS];
+        let api = &self.api;
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
             };
-            let raw = Raw::read(&self.api, pad.gamepad);
-            let touch = pad.dualsense.as_ref().and_then(|_| self.touch(pad.gamepad, raw.click));
+            let raw = Raw::read(api, pad.gamepad);
+            let touch = pad.dualsense.as_ref().and_then(|_| touch(api, pad.gamepad, raw.click));
             if touch != lock(&self.shared.touch)[slot] {
                 lock(&self.shared.touch)[slot] = touch;
             }
