@@ -61,8 +61,13 @@ jobs:
           VODKA with the full DualSense stack ported from dualsense-ps5-parity: adaptive triggers and the light bar, the R2 notch, the Adaptive Speed Limiter, the PS5 rumble curve, the pad's speaker and PadHaptics over USB audio, the car's engine haptics, and the touchpad's map pan and pinch read from SDL.
           '@
           $env:NOTES = $notes
-          gh release view $env:TAG 2>$null
-          if ($LASTEXITCODE -eq 0) {
+          # PowerShell 5.1 在 Actions 里是 $ErrorActionPreference=Stop，
+          # gh 往 stderr 写 "release not found" 会被当成终止错误，先放开再判断退出码。
+          $ErrorActionPreference = 'SilentlyContinue'
+          gh release view $env:TAG --json tagName | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+          if ($exists) {
             gh release upload $env:TAG dist/vodka-win64.zip dist/SHA256SUMS.txt --clobber
           } else {
             gh release create $env:TAG dist/vodka-win64.zip dist/SHA256SUMS.txt --title $env:TAG --notes $env:NOTES
