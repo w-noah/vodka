@@ -61,6 +61,21 @@ jobs:
             for f in launcher/package.json launcher/src-tauri/Cargo.toml launcher/src-tauri/Cargo.lock launcher/src-tauri/tauri.conf.json CHANGELOG.md; do
               case "$conflicts" in *" $f "*) git checkout --theirs -- "$f"; git add -- "$f"; echo "自动取上游：$f";; esac
             done
+            # updater.rs：取上游后把更新源改回本 fork，改完立刻验，写法变了就红停。
+            case "$conflicts" in *" launcher/src-tauri/src/updater.rs "*)
+              git checkout --theirs -- launcher/src-tauri/src/updater.rs
+              sed -i 's#^pub const REPO: &str = "skuza-oss/vodka";#pub const REPO: \&str = "w-noah/vodka";#' launcher/src-tauri/src/updater.rs
+              sed -i 's#api\.github\.com/repos/skuza-oss/vodka/releases#api.github.com/repos/w-noah/vodka/releases#' launcher/src-tauri/src/updater.rs
+              if ! grep -q '^pub const REPO: &str = "w-noah/vodka";' launcher/src-tauri/src/updater.rs; then
+                git merge --abort || true
+                echo "changed=false" >> "$GITHUB_OUTPUT"
+                echo "::error::updater.rs 取上游后 REPO 没能改回 w-noah/vodka（写法变了），得手工对"
+                exit 1
+              fi
+              git add -- launcher/src-tauri/src/updater.rs
+              echo "自动取上游并改回更新源：launcher/src-tauri/src/updater.rs"
+            ;;
+            esac
             left=$(git diff --name-only --diff-filter=U)
             if [ -n "$left" ]; then
               git merge --abort || true
